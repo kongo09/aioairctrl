@@ -1,8 +1,10 @@
 """CoAP client for Philips air purifiers."""
 
+import asyncio
 import json
 import logging
 import os
+from typing import Any
 
 from aiocoap import (
     NON,
@@ -18,19 +20,31 @@ from aioairctrl.coap.encryption import EncryptionContext
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_CONTROL_TIMEOUT = 5.0
+
 
 class Client:
     STATUS_PATH = "/sys/dev/status"
     CONTROL_PATH = "/sys/dev/control"
     SYNC_PATH = "/sys/dev/sync"
 
-    def __init__(self, host, port=5683):
+    def __init__(self, host: str, port: int = 5683) -> None:
+        """Create an uninitialized client; use Client.create() instead.
+
+        Args:
+            host: Hostname or IP address of the device.
+            port: CoAP port of the device.
+        """
         self.host = host
         self.port = port
         # Both are set together in _init; kept as None so shutdown() is safe to
         # call even if _init never completed.
         self._client_context: Context | None = None
         self._encryption_context: EncryptionContext | None = None
+        # Held for a whole set_control_values call, retries and resync included.
+        # All control requests draw from one encryption counter, and a resync
+        # resets it, so the device must see them one at a time.
+        self._control_lock = asyncio.Lock()
 
     @property
     def _ctx(self) -> Context:
@@ -138,17 +152,59 @@ class Client:
             if observation is not None:
                 observation.cancel()
 
-    async def set_control_value(self, key, value, retry_count=5, resync=True) -> bool:
+    async def set_control_value(
+        self,
+        key: str,
+        value: Any,
+        retry_count: int = 5,
+        resync: bool = True,
+        *,
+        timeout: float = DEFAULT_CONTROL_TIMEOUT,
+    ) -> bool:
+        """Set a single control value on the device.
+
+        Args:
+            key: Name of the control value.
+            value: Value to set.
+            retry_count: Number of retries after the first attempt.
+            resync: Whether to resync the client key after the first failed attempt.
+            timeout: Seconds to wait for each response before counting the attempt
+                as failed.
+
+        Returns:
+            True if the device accepted the command, False if every attempt failed.
+        """
         return await self.set_control_values(
-            data={key: value}, retry_count=retry_count, resync=resync
+            data={key: value}, retry_count=retry_count, resync=resync, timeout=timeout
         )
 
-    async def set_control_values(self, data: dict, retry_count=5, resync=True) -> bool:
+    async def set_control_values(
+        self,
+        data: dict[str, Any],
+        retry_count: int = 5,
+        resync: bool = True,
+        *,
+        timeout: float = DEFAULT_CONTROL_TIMEOUT,
+    ) -> bool:
         """Send a control command to the device, retrying on failure.
 
         On the first failure, if resync=True, the client re-syncs the
         encryption key before retrying. Subsequent failures retry without
         re-syncing (stale key is unlikely to be the cause after one resync).
+
+        Concurrent calls on one client are serialized: each call holds the
+        control lock until it returns, so its requests, retries and resync
+        never interleave with those of another call.
+
+        Args:
+            data: Control values to set, keyed by name.
+            retry_count: Number of retries after the first attempt.
+            resync: Whether to resync the client key after the first failed attempt.
+            timeout: Seconds to wait for each response (control or resync) before
+                counting the attempt as failed.
+
+        Returns:
+            True if the device accepted the command, False if every attempt failed.
         """
         state_desired = {
             "state": {
@@ -162,27 +218,52 @@ class Client:
         }
         payload = json.dumps(state_desired)
         logger.debug("REQUEST: %s", payload)
-        for attempt in range(retry_count + 1):
-            payload_encrypted = self._enc.encrypt(payload)
-            request = Message(
-                code=POST,
-                mtype=NON,
-                uri=f"coap://{self.host}:{self.port}{self.CONTROL_PATH}",
-                payload=payload_encrypted.encode(),
-            )
-            response = await self._ctx.request(request).response
-            logger.debug("RESPONSE: %s", response.payload)
-            result = json.loads(response.payload)
-            if result.get("status") == "success":
-                return True
-            if attempt == 0 and resync:
-                logger.debug("set_control_value failed, resyncing...")
-                await self._sync()
-            else:
-                logger.debug(
-                    "set_control_value failed, retrying (attempt %d/%d)...",
-                    attempt + 1,
-                    retry_count,
-                )
+        async with self._control_lock:
+            for attempt in range(retry_count + 1):
+                if await self._send_control(payload, timeout):
+                    return True
+                if attempt == 0 and resync:
+                    logger.debug("set_control_value failed, resyncing...")
+                    try:
+                        async with asyncio.timeout(timeout):
+                            await self._sync()
+                    except TimeoutError:
+                        logger.debug("resync timed out after %s s", timeout)
+                else:
+                    logger.debug(
+                        "set_control_value failed, retrying (attempt %d/%d)...",
+                        attempt + 1,
+                        retry_count,
+                    )
         logger.error("set_control_value failed: %s", data)
         return False
+
+    async def _send_control(self, payload: str, timeout: float) -> bool:
+        """Send one encrypted control request.
+
+        Must be called with the control lock held.
+
+        Args:
+            payload: JSON control payload, unencrypted.
+            timeout: Seconds to wait for the response.
+
+        Returns:
+            True if the device reported success, False if it reported anything
+            else or did not answer within timeout.
+        """
+        payload_encrypted = self._enc.encrypt(payload)
+        request = Message(
+            code=POST,
+            mtype=NON,
+            uri=f"coap://{self.host}:{self.port}{self.CONTROL_PATH}",
+            payload=payload_encrypted.encode(),
+        )
+        try:
+            async with asyncio.timeout(timeout):
+                response = await self._ctx.request(request).response
+        except TimeoutError:
+            logger.debug("set_control_value timed out after %s s", timeout)
+            return False
+        logger.debug("RESPONSE: %s", response.payload)
+        result = json.loads(response.payload)
+        return result.get("status") == "success"
