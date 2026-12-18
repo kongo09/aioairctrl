@@ -92,6 +92,7 @@ aioairctrl -H 192.168.1.100 --debug status
 import asyncio
 from aioairctrl import CoAPClient
 
+
 async def main():
     client = await CoAPClient.create(host="192.168.1.100")
     try:
@@ -111,6 +112,7 @@ async def main():
         await client.set_control_values({"om": 2, "rhset": 50})
     finally:
         await client.shutdown()
+
 
 asyncio.run(main())
 ```
