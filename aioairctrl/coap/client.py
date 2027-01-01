@@ -20,7 +20,9 @@ from aioairctrl.coap.encryption import EncryptionContext
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONTROL_TIMEOUT = 5.0
+# Seconds for each attempt. Devices answer within a second, but finding one in the network can
+# take up to 3 seconds. Only an attempt after that looks for it again.
+DEFAULT_CONTROL_TIMEOUT = 3.0
 
 
 class Client:
