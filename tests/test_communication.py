@@ -193,6 +193,82 @@ class TestCommands:
         run(scenario)
 
 
+class TestLostAnswers:
+    def test_command_is_sent_again(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.lose_answers = 1
+                assert await client.set_control_value("pwr", "1", timeout=0.1) is True
+
+            assert device.paths == ["sync", "control", "sync", "control"]
+            assert device.commands[0] == device.commands[1]
+
+        run(scenario)
+
+    def test_sync_gets_lost_too(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.lose_answers = 2
+                # The device has a new key that the client doesn't know, so it refuses this command.
+                assert (
+                    await client.set_control_value("pwr", "1", retry_count=1, timeout=0.1) is False
+                )
+                # The next command gets the new key.
+                assert await client.set_control_value("pwr", "1", timeout=0.1) is True
+
+        run(scenario)
+
+    def test_gives_up(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.silent = True
+                assert await client.set_control_value("pwr", "1", timeout=0.02) is False
+                assert device.paths == ["sync", "control", "sync"] + ["control"] * 5
+
+        run(scenario)
+
+
+class TestSimultaneousCommands:
+    def test_one_at_a_time(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.outdate_key()
+                results = await asyncio.gather(
+                    *(client.set_control_value("om", value) for value in range(4))
+                )
+                assert results == [True] * 4
+
+            # Only the first one is refused, and it finishes before the others start.
+            assert device.paths == ["sync", "control", "sync"] + ["control"] * 4
+            sent = [command["state"]["desired"]["om"] for command in device.commands]
+            assert sent == [0, 0, 1, 2, 3]
+
+        run(scenario)
+
+    def test_caller_gives_up(self):
+        """Home Assistant doesn't wait for all attempts, so it ends them in the middle."""
+
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.silent = True
+                results = await asyncio.gather(
+                    *(
+                        asyncio.wait_for(client.set_control_value("om", value), 0.1)
+                        for value in range(3)
+                    ),
+                    return_exceptions=True,
+                )
+                assert [type(result) for result in results] == [TimeoutError] * 3
+                # The others were still waiting for the first one and are never sent.
+                assert device.paths == ["sync", "control"]
+
+                device.silent = False
+                assert await client.set_control_value("om", 3) is True
+                assert [command["state"]["desired"]["om"] for command in device.commands] == [3]
+
+        run(scenario)
+
+
 def test_all_requests_are_non_confirmable():
     async def scenario(device: SimulatedDevice) -> None:
         async with connect(device) as client:

@@ -49,6 +49,8 @@ class SimulatedDevice(asyncio.DatagramProtocol):
         self.resets = 0
         # Whether it asks for a confirmation of its reports
         self.confirmable = False
+        # How many of the next answers get lost
+        self.lose_answers = 0
         # What can go wrong
         self.silent = False
         self.refuse_all = False
@@ -150,6 +152,9 @@ class SimulatedDevice(asyncio.DatagramProtocol):
         message_type: int = NON_CONFIRMABLE,
     ) -> None:
         """Send a "2.05 Content" message, put together by hand to not depend on aiocoap."""
+        if self.lose_answers:
+            self.lose_answers -= 1
+            return
         self._message_id += 1
         header = bytes([0x40 | message_type << 4 | len(token), 0x45])
         message = header + self._message_id.to_bytes(2, "big") + token
