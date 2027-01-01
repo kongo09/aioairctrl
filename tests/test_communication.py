@@ -22,6 +22,10 @@ async def connect(device: SimulatedDevice) -> AsyncIterator[CoAPClient]:
         await client.shutdown()
 
 
+# The first two were recorded from real devices.
+INVALID_KEYS = ["27AA\0\0\0\0", "31\0\0\0\0\0\0", "", "0A00000", "0A0000000", "0A00000G"]
+
+
 class TestConnect:
     def test_asks_for_the_key(self):
         async def scenario(device: SimulatedDevice) -> None:
@@ -31,6 +35,32 @@ class TestConnect:
                 assert re.fullmatch("[0-9A-F]{8}", request.payload)
 
         run(scenario)
+
+    @pytest.mark.parametrize("key", INVALID_KEYS)
+    def test_asks_again_if_the_key_is_invalid(self, key: str):
+        async def scenario(device: SimulatedDevice) -> None:
+            device.invalid_keys = [key]
+            async with connect(device) as client:
+                assert device.paths == ["sync", "sync"]
+                assert await client.set_control_value("pwr", "1") is True
+                assert device.keys == ["14000001"]
+
+        run(scenario)
+
+    def test_no_valid_key(self, caplog):
+        async def scenario(device: SimulatedDevice) -> None:
+            device.invalid_keys = INVALID_KEYS[:3]
+            async with connect(device) as client:
+                assert device.paths == ["sync"] * 3
+                # The status has its own key, so it can still be read.
+                status, _ = await client.get_status()
+                assert status == device.status
+                with pytest.raises(ValueError):
+                    await client.set_control_value("pwr", "1")
+                assert not device.commands
+
+        run(scenario)
+        assert caplog.text.count("invalid key") == 3
 
     def test_cleans_up_if_the_device_does_not_answer(self, monkeypatch):
         closed = []
@@ -170,6 +200,18 @@ class TestCommands:
             assert device.paths == ["sync", "control", "sync", "control"]
             assert device.keys == ["0A000001", "14000001"]
             assert device.commands[0] == device.commands[1]
+
+        run(scenario)
+
+    def test_outdated_key_and_the_new_one_is_invalid(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.outdate_key()
+                device.invalid_keys = INVALID_KEYS[:1]
+                assert await client.set_control_value("pwr", "1") is True
+
+            assert device.paths == ["sync", "control", "sync", "sync", "control"]
+            assert device.keys == ["0A000001", "1E000001"]
 
         run(scenario)
 
