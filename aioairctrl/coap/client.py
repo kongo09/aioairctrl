@@ -5,9 +5,9 @@ import logging
 import os
 
 from aiocoap import (
-    NON,
     Context,
     Message,
+    Unreliable,
 )
 from aiocoap.numbers.codes import (
     GET,
@@ -76,7 +76,7 @@ class Client:
         sync_request = os.urandom(4).hex().upper()
         request = Message(
             code=POST,
-            mtype=NON,
+            transport_tuning=Unreliable,
             uri=f"coap://{self.host}:{self.port}{self.SYNC_PATH}",
             payload=sync_request.encode(),
         )
@@ -90,7 +90,7 @@ class Client:
         logger.debug("retrieving status")
         request = Message(
             code=GET,
-            mtype=NON,
+            transport_tuning=Unreliable,
             uri=f"coap://{self.host}:{self.port}{self.STATUS_PATH}",
         )
         # observe=0 registers a CoAP observation; the first response carries
@@ -120,7 +120,7 @@ class Client:
         logger.debug("observing status")
         request = Message(
             code=GET,
-            mtype=NON,
+            transport_tuning=Unreliable,
             uri=f"coap://{self.host}:{self.port}{self.STATUS_PATH}",
         )
         request.opt.observe = 0
@@ -171,7 +171,7 @@ class Client:
             payload_encrypted = self._enc.encrypt(payload)
             request = Message(
                 code=POST,
-                mtype=NON,
+                transport_tuning=Unreliable,
                 uri=f"coap://{self.host}:{self.port}{self.CONTROL_PATH}",
                 payload=payload_encrypted.encode(),
             )
