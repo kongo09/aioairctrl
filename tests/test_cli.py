@@ -1,7 +1,12 @@
 # parse_args calls parser.parse_args() which reads sys.argv, so we patch it
+import asyncio
+import json
 from unittest.mock import patch
 
 import pytest
+
+from aioairctrl.cli import async_main
+from tests.simulated_device import HOST, SimulatedDevice, run, wait_until
 
 
 def _parse(argv):
@@ -56,55 +61,74 @@ class TestParseArgs:
             _parse(["-H", "192.168.1.1"])
 
 
-class TestValueParsing:
-    """Tests for the K=V parsing logic in async_main.
+async def _main(device: SimulatedDevice, *argv: str) -> None:
+    """Run the command line tool with a simulated device."""
+    with patch("sys.argv", ["aioairctrl", "-H", HOST, "-P", str(device.port), *argv]):
+        await async_main()
 
-    We extract and test the parsing logic directly to document current
-    behaviour and catch regressions when it is fixed.
-    """
 
-    def _parse_values(self, raw_values, value_as_int=False):
-        """Replicate the parsing loop from async_main."""
-        data = {}
-        for e in raw_values:
-            k, v = e.split("=", 1)  # NOTE: using the fixed split
-            if v == "true":
-                v = True
-            elif v == "false":
-                v = False
-            if value_as_int:
-                try:
-                    v = int(v)
-                except (ValueError, TypeError):
-                    return None
-            data[k] = v
-        return data
+class TestStatus:
+    def test_text(self, capsys):
+        async def scenario(device: SimulatedDevice) -> None:
+            device.max_age = 180
+            await _main(device, "status")
+            assert capsys.readouterr().out == f"{device.status}\nmax_age = 180\n"
 
-    def test_simple_string_value(self):
-        result = self._parse_values(["pwr=1"])
-        assert result == {"pwr": "1"}
+        run(scenario)
 
-    def test_boolean_true(self):
-        result = self._parse_values(["active=true"])
-        assert result == {"active": True}
+    def test_json(self, capsys):
+        async def scenario(device: SimulatedDevice) -> None:
+            await _main(device, "status", "--json")
+            assert json.loads(capsys.readouterr().out) == device.status
 
-    def test_boolean_false(self):
-        result = self._parse_values(["active=false"])
-        assert result == {"active": False}
+        run(scenario)
 
-    def test_integer_value(self):
-        result = self._parse_values(["speed=3"], value_as_int=True)
-        assert result == {"speed": 3}
+    def test_observe(self, capsys):
+        lines = []
 
-    def test_multiple_values(self):
-        result = self._parse_values(["pwr=1", "mode=2"])
-        assert result == {"pwr": "1", "mode": "2"}
+        def printed(count: int) -> bool:
+            lines.extend(capsys.readouterr().out.splitlines())
+            return len(lines) >= count
 
-    def test_value_containing_equals(self):
-        # This is the bug: split("=") fails, split("=", 1) handles it
-        result = self._parse_values(["filter=A=B"])
-        assert result == {"filter": "A=B"}
+        async def scenario(device: SimulatedDevice) -> None:
+            task = asyncio.create_task(_main(device, "status-observe", "--json"))
+            await wait_until(lambda: printed(1))
+            device.change(pm25=8)
+            await wait_until(lambda: printed(2))
+            task.cancel()
+            await task
+            assert [json.loads(line)["pm25"] for line in lines] == [7, 8]
 
-    def test_invalid_int_returns_none(self):
-        result = self._parse_values(["pwr=on"], value_as_int=True)
-        assert result is None
+        run(scenario)
+
+
+class TestSet:
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            (["pwr=1"], {"pwr": "1"}),
+            (["pwr=1", "mode=2"], {"pwr": "1", "mode": "2"}),
+            (["filter=A=B"], {"filter": "A=B"}),
+            (["active=true"], {"active": True}),
+            (["active=false"], {"active": False}),
+            (["-I", "speed=3"], {"speed": 3}),
+            (["-I", "active=true", "speed=3"], {"active": True, "speed": 3}),
+        ],
+    )
+    def test_values(self, argv, expected):
+        async def scenario(device: SimulatedDevice) -> None:
+            await _main(device, "set", *argv)
+            [command] = device.commands
+            app = {"CommandType": "app", "DeviceId": "", "EnduserId": ""}
+            # Compare the text, because 1 == True in Python.
+            assert json.dumps(command["state"]["desired"]) == json.dumps(app | expected)
+
+        run(scenario)
+
+    def test_invalid_int_sends_nothing(self, capsys):
+        async def scenario(device: SimulatedDevice) -> None:
+            await _main(device, "set", "-I", "speed=3", "pwr=on")
+            assert device.commands == []
+            assert "Cannot encode value 'on' as int" in capsys.readouterr().out
+
+        run(scenario)
