@@ -12,6 +12,7 @@ The first half becomes the AES-128 key, the second half the CBC IV.
 """
 
 import hashlib
+import re
 
 from Cryptodome.Cipher import AES
 from Cryptodome.Util.Padding import pad, unpad
@@ -29,7 +30,10 @@ class EncryptionContext:
         # Hex-encoded 4-byte counter, e.g. "00A3F1C2". None until set_client_key is called.
         self._client_key: str | None = None
 
-    def set_client_key(self, client_key):
+    def set_client_key(self, client_key: str) -> None:
+        """Use this key from now on. Raises ValueError and keeps the current one if it's invalid."""
+        if not re.fullmatch("[0-9A-Fa-f]{8}", client_key):
+            raise ValueError(f"Client key must be 8 hex characters, not {client_key!r}")
         self._client_key = client_key
 
     def _increment_client_key(self) -> str:

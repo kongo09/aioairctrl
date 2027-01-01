@@ -44,6 +44,8 @@ class SimulatedDevice(asyncio.DatagramProtocol):
         # The content of each command, refused ones included, and the key it was encrypted with
         self.commands: list[dict[str, Any]] = []
         self.keys: list[str] = []
+        # What it sends instead of the next client keys
+        self.invalid_keys: list[str] = []
         # How many messages the client has confirmed or rejected
         self.confirmations = 0
         self.resets = 0
@@ -107,7 +109,8 @@ class SimulatedDevice(asyncio.DatagramProtocol):
             case "/sys/dev/sync":
                 self._syncs += 1
                 self._last_key = self._syncs * 0x0A000000
-                self._send(message.token, addr, f"{self._last_key:08X}")
+                key = self.invalid_keys.pop(0) if self.invalid_keys else f"{self._last_key:08X}"
+                self._send(message.token, addr, key)
             case "/sys/dev/status":
                 self._observer = (message.token, addr)
                 self._report()

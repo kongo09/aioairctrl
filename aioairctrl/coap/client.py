@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 
 
 class Client:
+    # How often to ask for the client key if the device sends an invalid one
+    SYNC_ATTEMPTS = 3
+
     STATUS_PATH = "/sys/dev/status"
     CONTROL_PATH = "/sys/dev/control"
     SYNC_PATH = "/sys/dev/sync"
@@ -71,7 +74,20 @@ class Client:
 
         The client sends a random 4-byte hex string; the device responds with
         the client key that must be used for all subsequent encrypted messages.
+
+        Some devices send an invalid key now and then, for example with zero bytes
+        in it, so ask again in that case. If no key is valid, the current one is kept:
+        without a valid key, commands fail, but the status can still be read.
         """
+        for _ in range(self.SYNC_ATTEMPTS):
+            client_key = await self._request_client_key()
+            try:
+                self._enc.set_client_key(client_key)
+                return
+            except ValueError:
+                logger.warning("device sent an invalid key: %r", client_key)
+
+    async def _request_client_key(self) -> str:
         logger.debug("syncing")
         sync_request = os.urandom(4).hex().upper()
         request = Message(
@@ -81,9 +97,9 @@ class Client:
             payload=sync_request.encode(),
         )
         response = await self._ctx.request(request).response
-        client_key = response.payload.decode()
+        client_key = response.payload.decode(errors="replace")
         logger.debug("synced: %s", client_key)
-        self._enc.set_client_key(client_key)
+        return client_key
 
     async def get_status(self):
         """Return (state_reported, max_age) for the current device status."""
