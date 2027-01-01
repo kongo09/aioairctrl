@@ -108,7 +108,10 @@ class Client:
         return state_reported["state"]["reported"], max_age
 
     async def observe_status(self):
-        """Async generator that yields state_reported dicts as the device pushes updates."""
+        """Async generator that yields state_reported dicts as the device pushes updates.
+
+        A status that cannot be read is logged and skipped. Some devices send one now and then.
+        """
 
         def decrypt_status(response):
             payload_encrypted = response.payload.decode()
@@ -116,6 +119,14 @@ class Client:
             logger.debug("observation status: %s", payload)
             status = json.loads(payload)
             return status["state"]["reported"]
+
+        def read_status(response):
+            """Return the status, or None if it cannot be read."""
+            try:
+                return decrypt_status(response)
+            except (DigestMismatchException, ValueError) as err:
+                logger.warning("dropping unreadable status notification: %r", err)
+                return None
 
         logger.debug("observing status")
         request = Message(
@@ -128,15 +139,12 @@ class Client:
         observation = requester.observation
         try:
             response = await requester.response
-            yield decrypt_status(response)
+            if (status := read_status(response)) is not None:
+                yield status
             if observation is not None:
                 async for response in observation:
-                    try:
-                        status = decrypt_status(response)
-                    except (DigestMismatchException, ValueError) as err:
-                        logger.warning("dropping unreadable status notification: %r", err)
-                        continue
-                    yield status
+                    if (status := read_status(response)) is not None:
+                        yield status
         finally:
             # Cancel the observation when the caller stops iterating, so the
             # device stops sending notifications and aiocoap frees its resources.

@@ -52,6 +52,8 @@ class SimulatedDevice(asyncio.DatagramProtocol):
         # What can go wrong
         self.silent = False
         self.refuse_all = False
+        # Changes the encrypted content of the next report
+        self.damage: Callable[[str], str] | None = None
 
         self._syncs = 0
         self._last_key = 0
@@ -138,6 +140,8 @@ class SimulatedDevice(asyncio.DatagramProtocol):
         encryption = EncryptionContext()
         encryption.set_client_key(f"{self._reports:08X}")
         payload = encryption.encrypt(json.dumps({"state": {"reported": self.status}}))
+        if self.damage is not None:
+            payload, self.damage = self.damage(payload), None
         message_type = CONFIRMABLE if self.confirmable else NON_CONFIRMABLE
         self._send(token, addr, payload, options, message_type)
 
