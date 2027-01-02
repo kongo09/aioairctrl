@@ -1,8 +1,9 @@
 """Tests for the client with a simulated device: what goes over the network, and what comes back."""
 
 import asyncio
+import hashlib
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -11,6 +12,7 @@ from aiocoap import Context
 from aiocoap.error import LibraryShutdown, NetworkError
 
 from aioairctrl import CoAPClient
+from aioairctrl.coap.encryption import EncryptionContext
 from tests.simulated_device import HOST, NON_CONFIRMABLE, SimulatedDevice, run, wait_until
 
 
@@ -205,6 +207,84 @@ class TestStatus:
                 await updates.aclose()
 
         run(scenario)
+
+
+def _zero_bytes(payload: str) -> str:
+    """Put two zero bytes into the content, with a matching checksum, as real devices did (#14)."""
+    content = payload[:-64]
+    middle = len(content) // 2
+    content = content[:middle] + "\0\0" + content[middle + 2 :]
+    return content + hashlib.sha256(content.encode()).hexdigest().upper()
+
+
+def _wrong_checksum(payload: str) -> str:
+    return payload[:-64] + "0" * 64
+
+
+def _garbled(old: str, new: str) -> Callable[[str], str]:
+    """Change the text before it is encrypted, so that the checksum is right."""
+
+    def damage(payload: str) -> str:
+        encryption = EncryptionContext()
+        encryption.set_client_key(payload[:8])
+        content = encryption.decrypt(payload)
+        assert old in content
+        return encryption.encrypt(content.replace(old, new, 1))
+
+    return damage
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _zero_bytes,
+        _wrong_checksum,
+        # Recorded from a real device (#14)
+        pytest.param(
+            _garbled('"state": {"reported"', '"st`\x00\x12-H\x01%rnsjzted"'), id="garbled_text"
+        ),
+        pytest.param(_garbled('"state"', '"st#te"'), id="garbled_name"),
+        pytest.param(_garbled('"state": ', '"state": 1, "": '), id="garbled_structure"),
+    ],
+)
+class TestUnreadableStatus:
+    def test_first_status(self, damage, caplog):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.damage = damage
+                updates = client.observe_status()
+                update = asyncio.ensure_future(anext(updates))
+                await wait_until(lambda: "unreadable status" in caplog.text or update.done())
+                assert not update.done()
+
+                device.change(pm25=8)
+                assert (await update)["pm25"] == 8
+                # It goes on without asking the device again.
+                assert device.paths == ["sync", "status"]
+                await updates.aclose()
+
+        run(scenario)
+        assert caplog.text.count("unreadable status") == 1
+
+    def test_later_status(self, damage, caplog):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                updates = client.observe_status()
+                assert (await anext(updates))["pm25"] == 7
+
+                update = asyncio.ensure_future(anext(updates))
+                device.damage = damage
+                device.change(pm25=8)
+                await wait_until(lambda: "unreadable status" in caplog.text or update.done())
+                assert not update.done()
+
+                device.change(pm25=9)
+                assert (await update)["pm25"] == 9
+                assert device.paths == ["sync", "status"]
+                await updates.aclose()
+
+        run(scenario)
+        assert caplog.text.count("unreadable status") == 1
 
 
 class TestCommands:
