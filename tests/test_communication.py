@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -11,6 +11,7 @@ import pytest
 from aiocoap import Context
 
 from aioairctrl import CoAPClient
+from aioairctrl.coap.encryption import EncryptionContext
 from tests.simulated_device import HOST, NON_CONFIRMABLE, SimulatedDevice, run, wait_until
 
 
@@ -145,7 +146,32 @@ def _wrong_checksum(payload: str) -> str:
     return payload[:-64] + "0" * 64
 
 
-@pytest.mark.parametrize("damage", [_zero_bytes, _wrong_checksum])
+def _garbled(old: str, new: str) -> Callable[[str], str]:
+    """Change the text before it is encrypted, so that the checksum is right."""
+
+    def damage(payload: str) -> str:
+        encryption = EncryptionContext()
+        encryption.set_client_key(payload[:8])
+        content = encryption.decrypt(payload)
+        assert old in content
+        return encryption.encrypt(content.replace(old, new, 1))
+
+    return damage
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        _zero_bytes,
+        _wrong_checksum,
+        # Recorded from a real device (#14)
+        pytest.param(
+            _garbled('"state": {"reported"', '"st`\x00\x12-H\x01%rnsjzted"'), id="garbled_text"
+        ),
+        pytest.param(_garbled('"state"', '"st#te"'), id="garbled_name"),
+        pytest.param(_garbled('"state": ', '"state": 1, "": '), id="garbled_structure"),
+    ],
+)
 class TestUnreadableStatus:
     def test_first_status(self, damage, caplog):
         async def scenario(device: SimulatedDevice) -> None:

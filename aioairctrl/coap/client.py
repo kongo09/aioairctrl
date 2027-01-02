@@ -124,7 +124,7 @@ class Client:
             """Return the status, or None if it cannot be read."""
             try:
                 return decrypt_status(response)
-            except (DigestMismatchException, ValueError) as err:
+            except (DigestMismatchException, ValueError, KeyError, TypeError) as err:
                 logger.warning("dropping unreadable status notification: %r", err)
                 return None
 
