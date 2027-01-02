@@ -38,7 +38,7 @@ class Client:
     @property
     def _ctx(self) -> Context:
         if self._client_context is None:
-            raise RuntimeError("Client not initialized; use Client.create()")
+            raise RuntimeError("Client not initialized or already shut down; use Client.create()")
         return self._client_context
 
     @property
@@ -66,8 +66,11 @@ class Client:
         return obj
 
     async def shutdown(self) -> None:
-        if self._client_context:
-            await self._client_context.shutdown()
+        """Close the connection. Does nothing if it is already closed."""
+        # aiocoap cannot shut down a context twice.
+        context, self._client_context = self._client_context, None
+        if context is not None:
+            await context.shutdown()
 
     async def _sync(self):
         """Exchange a nonce with the device to obtain the initial client key.
@@ -149,9 +152,10 @@ class Client:
                 async for response in observation:
                     yield decrypt_status(response)
         finally:
-            # Cancel the observation when the caller stops iterating, so the
-            # device stops sending notifications and aiocoap frees its resources.
-            if observation is not None:
+            # Cancel the observation when the caller stops iterating, so aiocoap frees
+            # its resources. If it ended by itself, for example because of a network
+            # error, aiocoap has already cancelled it and does not allow it twice.
+            if observation is not None and not observation.cancelled:
                 observation.cancel()
 
     async def set_control_value(self, key, value, retry_count=5, resync=True) -> bool:

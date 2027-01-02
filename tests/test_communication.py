@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from aiocoap import Context
+from aiocoap.error import LibraryShutdown, NetworkError
 
 from aioairctrl import CoAPClient
 from tests.simulated_device import HOST, NON_CONFIRMABLE, SimulatedDevice, run, wait_until
@@ -85,6 +86,16 @@ class TestConnect:
 
         run(scenario)
 
+    def test_shut_down_twice(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                await client.shutdown()
+                await client.shutdown()
+                with pytest.raises(RuntimeError, match="shut down"):
+                    await client.get_status()
+
+        run(scenario)
+
     def test_a_client_that_never_connected(self):
         async def scenario(device: SimulatedDevice) -> None:
             client = CoAPClient(HOST, device.port)
@@ -146,6 +157,40 @@ class TestStatus:
 
                 # The connection still works.
                 assert await client.set_control_value("pwr", "0") is True
+
+        run(scenario)
+
+    def test_device_ends_the_observation(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                updates = client.observe_status()
+                await anext(updates)
+                device.observable = False
+                device.change(pm25=8)
+                # The last status still arrives, and then it ends without an error.
+                assert [status["pm25"] async for status in updates] == [8]
+
+        run(scenario)
+
+    def test_network_error_while_observing(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                device.disappear()
+                with pytest.raises(NetworkError):
+                    await anext(client.observe_status())
+
+        run(scenario)
+
+    def test_shut_down_while_observing(self):
+        async def scenario(device: SimulatedDevice) -> None:
+            async with connect(device) as client:
+                updates = client.observe_status()
+                await anext(updates)
+                update = asyncio.ensure_future(anext(updates))
+                await asyncio.sleep(0)
+                await client.shutdown()
+                with pytest.raises(LibraryShutdown):
+                    await update
 
         run(scenario)
 
