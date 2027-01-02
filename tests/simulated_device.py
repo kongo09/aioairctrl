@@ -40,6 +40,8 @@ class SimulatedDevice(asyncio.DatagramProtocol):
     def __init__(self) -> None:
         self.status: dict[str, Any] = {"name": "Büro", "pwr": "1", "pm25": 7}
         self.max_age: int | None = None
+        # Whether it goes on reporting after an answer
+        self.observable = True
         self.requests: list[Request] = []
         # The content of each command, refused ones included, and the key it was encrypted with
         self.commands: list[dict[str, Any]] = []
@@ -80,6 +82,10 @@ class SimulatedDevice(asyncio.DatagramProtocol):
     def outdate_key(self) -> None:
         """Expect a higher key than the client has, until it asks for a new one."""
         self._last_key = 0xF0000000
+
+    def disappear(self) -> None:
+        """Close the port, so that the network reports an error to the client."""
+        self._transport.close()
 
     def connection_made(self, transport: Any) -> None:
         self._transport = transport
@@ -135,7 +141,7 @@ class SimulatedDevice(asyncio.DatagramProtocol):
         assert self._observer is not None
         token, addr = self._observer
         self._reports += 1
-        options = [(OBSERVE, self._reports)]
+        options = [(OBSERVE, self._reports)] if self.observable else []
         if self.max_age is not None:
             options.append((MAX_AGE, self.max_age))
         encryption = EncryptionContext()
